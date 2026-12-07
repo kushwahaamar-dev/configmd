@@ -4,6 +4,7 @@ Validator for tracked changes in Word documents.
 
 import subprocess
 import tempfile
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 
@@ -27,89 +28,68 @@ class RedliningValidator:
             print(f"FAILED - Modified document.xml not found at {modified_file}")
             return False
 
-        # First, check if there are any tracked changes by Claude to validate
+        # Parse modified XML once and check if there are any tracked changes by Claude
         try:
-            import xml.etree.ElementTree as ET
+            modified_tree = ET.parse(modified_file)
+            modified_root = modified_tree.getroot()
+        except ET.ParseError as e:
+            print(f"FAILED - Error parsing XML files: {e}")
+            return False
 
-            tree = ET.parse(modified_file)
-            root = tree.getroot()
+        w_ns = self.namespaces["w"]
+        del_tag = f"{{{w_ns}}}del"
+        ins_tag = f"{{{w_ns}}}ins"
+        author_attr = f"{{{w_ns}}}author"
 
-            # Check for w:del or w:ins tags authored by Claude
-            del_elements = root.findall(".//w:del", self.namespaces)
-            ins_elements = root.findall(".//w:ins", self.namespaces)
-
-            # Filter to only include changes by Claude
-            claude_del_elements = [
-                elem
-                for elem in del_elements
-                if elem.get(f"{{{self.namespaces['w']}}}author") == "Claude"
-            ]
-            claude_ins_elements = [
-                elem
-                for elem in ins_elements
-                if elem.get(f"{{{self.namespaces['w']}}}author") == "Claude"
-            ]
-
-            # Redlining validation is only needed if tracked changes by Claude have been used.
-            if not claude_del_elements and not claude_ins_elements:
-                if self.verbose:
-                    print("PASSED - No tracked changes by Claude found.")
-                return True
-
-        except Exception:
-            # If we can't parse the XML, continue with full validation
-            pass
-
-        # Create temporary directory for unpacking original docx
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_path = Path(temp_dir)
-
-            # Unpack original docx
-            try:
-                with zipfile.ZipFile(self.original_docx, "r") as zip_ref:
-                    zip_ref.extractall(temp_path)
-            except Exception as e:
-                print(f"FAILED - Error unpacking original docx: {e}")
-                return False
-
-            original_file = temp_path / "word" / "document.xml"
-            if not original_file.exists():
-                print(
-                    f"FAILED - Original document.xml not found in {self.original_docx}"
-                )
-                return False
-
-            # Parse both XML files using xml.etree.ElementTree for redlining validation
-            try:
-                import xml.etree.ElementTree as ET
-
-                modified_tree = ET.parse(modified_file)
-                modified_root = modified_tree.getroot()
-                original_tree = ET.parse(original_file)
-                original_root = original_tree.getroot()
-            except ET.ParseError as e:
-                print(f"FAILED - Error parsing XML files: {e}")
-                return False
-
-            # Remove Claude's tracked changes from both documents
-            self._remove_claude_tracked_changes(original_root)
-            self._remove_claude_tracked_changes(modified_root)
-
-            # Extract and compare text content
-            modified_text = self._extract_text_content(modified_root)
-            original_text = self._extract_text_content(original_root)
-
-            if modified_text != original_text:
-                # Show detailed character-level differences for each paragraph
-                error_message = self._generate_detailed_diff(
-                    original_text, modified_text
-                )
-                print(error_message)
-                return False
-
+        # Redlining validation is only needed if tracked changes by Claude have been used.
+        has_claude_changes = any(
+            elem.get(author_attr) == "Claude"
+            for tag in (del_tag, ins_tag)
+            for elem in modified_root.iter(tag)
+        )
+        if not has_claude_changes:
             if self.verbose:
-                print("PASSED - All changes by Claude are properly tracked")
+                print("PASSED - No tracked changes by Claude found.")
             return True
+
+        # Read original word/document.xml directly from the docx zip (avoids full disk extraction)
+        try:
+            with zipfile.ZipFile(self.original_docx, "r") as zip_ref:
+                original_xml_bytes = zip_ref.read("word/document.xml")
+        except KeyError:
+            print(
+                f"FAILED - Original document.xml not found in {self.original_docx}"
+            )
+            return False
+        except Exception as e:
+            print(f"FAILED - Error unpacking original docx: {e}")
+            return False
+
+        try:
+            original_root = ET.fromstring(original_xml_bytes)
+        except ET.ParseError as e:
+            print(f"FAILED - Error parsing XML files: {e}")
+            return False
+
+        # Remove Claude's tracked changes from both documents
+        self._remove_claude_tracked_changes(original_root)
+        self._remove_claude_tracked_changes(modified_root)
+
+        # Extract and compare text content
+        modified_text = self._extract_text_content(modified_root)
+        original_text = self._extract_text_content(original_root)
+
+        if modified_text != original_text:
+            # Show detailed character-level differences for each paragraph
+            error_message = self._generate_detailed_diff(
+                original_text, modified_text
+            )
+            print(error_message)
+            return False
+
+        if self.verbose:
+            print("PASSED - All changes by Claude are properly tracked")
+        return True
 
     def _generate_detailed_diff(self, original_text, modified_text):
         """Generate detailed word-level differences using git word diff."""
@@ -216,40 +196,43 @@ class RedliningValidator:
 
     def _remove_claude_tracked_changes(self, root):
         """Remove tracked changes authored by Claude from the XML root."""
-        ins_tag = f"{{{self.namespaces['w']}}}ins"
-        del_tag = f"{{{self.namespaces['w']}}}del"
-        author_attr = f"{{{self.namespaces['w']}}}author"
+        w_ns = self.namespaces["w"]
+        ins_tag = f"{{{w_ns}}}ins"
+        del_tag = f"{{{w_ns}}}del"
+        author_attr = f"{{{w_ns}}}author"
 
-        # Remove w:ins elements
+        # Remove w:ins elements in O(C) per parent
         for parent in root.iter():
-            to_remove = []
-            for child in parent:
-                if child.tag == ins_tag and child.get(author_attr) == "Claude":
-                    to_remove.append(child)
-            for elem in to_remove:
-                parent.remove(elem)
+            if any(
+                child.tag == ins_tag and child.get(author_attr) == "Claude"
+                for child in parent
+            ):
+                parent[:] = [
+                    child
+                    for child in parent
+                    if not (
+                        child.tag == ins_tag and child.get(author_attr) == "Claude"
+                    )
+                ]
 
-        # Unwrap content in w:del elements where author is "Claude"
-        deltext_tag = f"{{{self.namespaces['w']}}}delText"
-        t_tag = f"{{{self.namespaces['w']}}}t"
+        # Unwrap content in w:del elements where author is "Claude" in O(C) per parent
+        deltext_tag = f"{{{w_ns}}}delText"
+        t_tag = f"{{{w_ns}}}t"
 
         for parent in root.iter():
-            to_process = []
-            for child in parent:
-                if child.tag == del_tag and child.get(author_attr) == "Claude":
-                    to_process.append((child, list(parent).index(child)))
-
-            # Process in reverse order to maintain indices
-            for del_elem, del_index in reversed(to_process):
-                # Convert w:delText to w:t before moving
-                for elem in del_elem.iter():
-                    if elem.tag == deltext_tag:
-                        elem.tag = t_tag
-
-                # Move all children of w:del to its parent before removing w:del
-                for child in reversed(list(del_elem)):
-                    parent.insert(del_index, child)
-                parent.remove(del_elem)
+            if any(
+                child.tag == del_tag and child.get(author_attr) == "Claude"
+                for child in parent
+            ):
+                new_children = []
+                for child in parent:
+                    if child.tag == del_tag and child.get(author_attr) == "Claude":
+                        for elem in child.iter(deltext_tag):
+                            elem.tag = t_tag
+                        new_children.extend(child)
+                    else:
+                        new_children.append(child)
+                parent[:] = new_children
 
     def _extract_text_content(self, root):
         """Extract text content from Word XML, preserving paragraph structure.
@@ -261,12 +244,9 @@ class RedliningValidator:
         t_tag = f"{{{self.namespaces['w']}}}t"
 
         paragraphs = []
-        for p_elem in root.findall(f".//{p_tag}"):
+        for p_elem in root.iter(p_tag):
             # Get all text elements within this paragraph
-            text_parts = []
-            for t_elem in p_elem.findall(f".//{t_tag}"):
-                if t_elem.text:
-                    text_parts.append(t_elem.text)
+            text_parts = [t_elem.text for t_elem in p_elem.iter(t_tag) if t_elem.text]
             paragraph_text = "".join(text_parts)
             # Skip empty paragraphs - they don't affect content validation
             if paragraph_text:

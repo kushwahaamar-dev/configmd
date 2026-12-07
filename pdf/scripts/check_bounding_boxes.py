@@ -1,3 +1,4 @@
+from collections import defaultdict
 from dataclasses import dataclass
 import json
 import sys
@@ -14,43 +15,53 @@ class RectAndField:
     field: dict
 
 
+def rects_intersect(r1, r2):
+    disjoint_horizontal = r1[0] >= r2[2] or r1[2] <= r2[0]
+    disjoint_vertical = r1[1] >= r2[3] or r1[3] <= r2[1]
+    return not (disjoint_horizontal or disjoint_vertical)
+
+
 # Returns a list of messages that are printed to stdout for Claude to read.
 def get_bounding_box_messages(fields_json_stream) -> list[str]:
     messages = []
     fields = json.load(fields_json_stream)
     messages.append(f"Read {len(fields['form_fields'])} fields")
 
-    def rects_intersect(r1, r2):
-        disjoint_horizontal = r1[0] >= r2[2] or r1[2] <= r2[0]
-        disjoint_vertical = r1[1] >= r2[3] or r1[3] <= r2[1]
-        return not (disjoint_horizontal or disjoint_vertical)
-
-    rects_and_fields = []
-    for f in fields["form_fields"]:
-        rects_and_fields.append(RectAndField(f["label_bounding_box"], "label", f))
-        rects_and_fields.append(RectAndField(f["entry_bounding_box"], "entry", f))
-
+    rects_by_page = defaultdict(list)
     has_error = False
-    for i, ri in enumerate(rects_and_fields):
-        # This is O(N^2); we can optimize if it becomes a problem.
-        for j in range(i + 1, len(rects_and_fields)):
-            rj = rects_and_fields[j]
-            if ri.field["page_number"] == rj.field["page_number"] and rects_intersect(ri.rect, rj.rect):
+    for f in fields["form_fields"]:
+        page_boxes = rects_by_page[f["page_number"]]
+        page_boxes.append(RectAndField(f["label_bounding_box"], "label", f))
+        entry_rect = f["entry_bounding_box"]
+        page_boxes.append(RectAndField(entry_rect, "entry", f))
+        if "entry_text" in f:
+            font_size = f["entry_text"].get("font_size", 14)
+            entry_height = entry_rect[3] - entry_rect[1]
+            if entry_height < font_size:
                 has_error = True
-                if ri.field is rj.field:
-                    messages.append(f"FAILURE: intersection between label and entry bounding boxes for `{ri.field['description']}` ({ri.rect}, {rj.rect})")
-                else:
-                    messages.append(f"FAILURE: intersection between {ri.rect_type} bounding box for `{ri.field['description']}` ({ri.rect}) and {rj.rect_type} bounding box for `{rj.field['description']}` ({rj.rect})")
+                messages.append(f"FAILURE: entry bounding box height ({entry_height}) for `{f['description']}` is too short for the text content (font size: {font_size}). Increase the box height or decrease the font size.")
                 if len(messages) >= 20:
                     messages.append("Aborting further checks; fix bounding boxes and try again")
                     return messages
-        if ri.rect_type == "entry":
-            if "entry_text" in ri.field:
-                font_size = ri.field["entry_text"].get("font_size", 14)
-                entry_height = ri.rect[3] - ri.rect[1]
-                if entry_height < font_size:
+
+    # Group by page and sweep sorted x0 intervals: O(N log N + K) instead of O(N^2).
+    for page_boxes in rects_by_page.values():
+        page_boxes.sort(key=lambda item: item.rect[0])
+        n = len(page_boxes)
+        for i in range(n):
+            ri = page_boxes[i]
+            ri_x0, ri_y0, ri_x1, ri_y1 = ri.rect
+            for j in range(i + 1, n):
+                rj = page_boxes[j]
+                rj_x0, rj_y0, rj_x1, rj_y1 = rj.rect
+                if rj_x0 >= ri_x1:
+                    break
+                if ri_x0 < rj_x1 and ri_y0 < rj_y1 and ri_y1 > rj_y0:
                     has_error = True
-                    messages.append(f"FAILURE: entry bounding box height ({entry_height}) for `{ri.field['description']}` is too short for the text content (font size: {font_size}). Increase the box height or decrease the font size.")
+                    if ri.field is rj.field:
+                        messages.append(f"FAILURE: intersection between label and entry bounding boxes for `{ri.field['description']}` ({ri.rect}, {rj.rect})")
+                    else:
+                        messages.append(f"FAILURE: intersection between {ri.rect_type} bounding box for `{ri.field['description']}` ({ri.rect}) and {rj.rect_type} bounding box for `{rj.field['description']}` ({rj.rect})")
                     if len(messages) >= 20:
                         messages.append("Aborting further checks; fix bounding boxes and try again")
                         return messages

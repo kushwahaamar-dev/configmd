@@ -69,6 +69,13 @@ def package_skill(skill_path, output_dir=None):
             # Walk through the skill directory
             for file_path in skill_path.rglob('*'):
                 if file_path.is_file():
+                    resolved_file = file_path.resolve()
+                    # Avoid self-inclusion when output_dir is inside skill_path
+                    if resolved_file == skill_filename:
+                        continue
+                    # Reject symlinks escaping the skill directory
+                    if not resolved_file.is_relative_to(skill_path):
+                        raise ValueError(f"Refusing to package file outside skill directory: {file_path}")
                     # Calculate the relative path within the zip
                     arcname = file_path.relative_to(skill_path.parent)
                     zipf.write(file_path, arcname)
